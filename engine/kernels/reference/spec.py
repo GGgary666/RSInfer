@@ -182,3 +182,14 @@ def accept(logits: torch.Tensor, drafts: torch.Tensor, temperatures: Sequence[fl
     tokens = torch.cat([drafts, drafts[:, :1]], dim=1)
     tokens[rows, accepted] = drawn
     return tokens, accepted + 1
+
+
+def copy_rows(source: torch.Tensor, target: torch.Tensor, src: torch.Tensor | None, dst: torch.Tensor | None,
+              rows: int) -> None:
+    values = source[:rows] if src is None else source.index_select(0, src.long())
+    if src is None and source.untyped_storage().data_ptr() == target.untyped_storage().data_ptr():
+        values = values.clone()
+    if dst is None:
+        target[:rows].copy_(values)
+    else:
+        target.index_copy_(0, dst.long(), values.to(target.dtype))

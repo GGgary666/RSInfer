@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from typing import Any
 
 import torch
@@ -26,7 +27,7 @@ def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Host ``values`` on ``device`` without waiting for the work queued there: from pinned memory,
     ``non_blocking``, as SGLang's ``ForwardBatch`` copies its inputs. A blocking copy would wait
     for the step still running, and so would the next step's preparation."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu"):
         return values.to(device)
     return values.pin_memory().to(device, non_blocking=True)
 
@@ -108,7 +109,10 @@ class MambaPool:
         if self.spec_steps:
             lanes = (n, self.spec_lanes, self.spec_steps)
             iconv = self.platform.alloc(0, 0, shape=(*lanes, *conv_shape), dtype=conv_dtype)
-            itemporal = self.platform.alloc(0, 0, shape=(*lanes, *temporal_shape), dtype=ssm_dtype)
+            compact_temp = (2 <= self.spec_steps <= 8 and temporal_shape[1:] == (128, 128) and ssm_dtype == "f32"
+                            and self.conv is not None and self.conv.device.type == "npu")
+            itemp_tail = (temporal_shape[0], 1, 257) if compact_temp else temporal_shape
+            itemporal = self.platform.alloc(0, 0, shape=(*lanes, *itemp_tail), dtype=ssm_dtype)
             self.allocated += [iconv, itemporal]
             self.intermediate = (self.platform.tensor(iconv), self.platform.tensor(itemporal))
         self.mamba_layer_ids, self.decls = [d.layer for d in decls], list(decls)
@@ -153,8 +157,34 @@ class MambaPool:
         conv, _ = self._tensors()
         return on_device(torch.tensor(list(items), dtype=torch.int64) + 1, conv.device)
 
+    def _init_ascend_slots(self, dst: Sequence[int], src: Sequence[int] | None = None) -> bool:
+        conv, temporal = self._tensors()
+        if conv.device.type != "npu" or not conv.is_contiguous() or not temporal.is_contiguous():
+            return False
+        if src is not None and (len(src) != len(dst) or len(set(dst)) != len(dst) or not set(src).isdisjoint(dst)):
+            return False
+        if any(i < -1 or i >= self.size for i in (*dst, *(src or ()))) or find_spec("triton") is None:
+            return False
+        from state.gdn_slots.ascend import init_slots
+
+        if src is None:
+            dst = list(dict.fromkeys(dst))
+        old = self.indices(src) if src is not None else None
+        new = self.indices(dst)
+        for pool in (conv, temporal):
+            # Small pools do not amortize dispatch of the tiled copy.
+            if pool.numel() * pool.element_size() >= 16 * (1 << 20):
+                init_slots(pool, new, old)
+            elif old is None:
+                pool.index_fill_(1, new, 0)
+            else:
+                pool[:, new] = pool[:, old]
+        return True
+
     def copy(self, src: Sequence[int], dst: Sequence[int]) -> None:
         """``copy_from``: clone conv and temporal state from ``src`` slots into ``dst`` slots."""
+        if self._init_ascend_slots(dst, src):
+            return
         conv, temporal = self._tensors()
         src_indices, dst_indices = self.indices(src), self.indices(dst)
         conv[:, dst_indices] = conv[:, src_indices]
@@ -162,6 +192,8 @@ class MambaPool:
 
     def clear(self, items: Sequence[int]) -> None:
         """``clear_slots``: zero out the state at the given slots."""
+        if self._init_ascend_slots(items):
+            return
         conv, temporal = self._tensors()
         idx64 = self.indices(items)
         conv.index_fill_(1, idx64, 0)

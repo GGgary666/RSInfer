@@ -12,8 +12,9 @@
 
 ## 查找已有实测
 
+- **Qwen3.6-35B-A3B W8A8 双 910C**。当前部署方案、1K / 16K 冻结复测、精度边界与启动命令。 [性能收尾](rsi/2026-11-27-qwen36-ascend-closeout.md)
 - **Qwen3 与 vLLM Ascend 对照**。单 die Qwen3 的 BF16 输出与性能、双副本验证，以及 vLLM GLM 的冷暖组与池复用结果。 [910C 部署与实测](rsi/2026-11-26-ascend-a3.md)
 - **原生 GLM 基线与机制验证**。按实验查 ACL Graph 回放、跨域前缀复制、CANN profile 和完整模型 MemCache 恢复。 [原生执行优化记录](rsi/2026-11-26-glm53-native.md)
 - **原生 GLM 后续迭代**。16-die 双域配置下每轮的 identity、收益、精度、保留或回退决定及复现参数。 [逐轮实验台账](rsi/2026-11-26-glm53-native-rsi-iter.md)
 
-以上记录对应 2026-11-26 的实验环境。配置、结论和汇总表随仓库保存。打开原始 trace、CSV 和日志链接时，需在仓库同级放置配套的 `ascend-a3-results/2026-11-26/` 产物目录。
+Qwen3.6 收尾记录对应 2026-11-27，其冻结验收、源码快照和校验清单位于本仓库的 `.runs/qwen36-research/`。其余三项记录对应 2026-11-26 的实验环境，原始 trace、CSV 和日志位于仓库同级的 `ascend-a3-results/2026-11-26/` 目录。

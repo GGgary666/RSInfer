@@ -26,7 +26,7 @@ tokens as the window, and right for a shorter one.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -49,7 +49,7 @@ def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Host ``values`` on ``device`` without waiting for the work queued there: from pinned memory,
     ``non_blocking``, as SGLang's ``ForwardBatch`` copies its inputs. A blocking copy would wait
     for the step still running, and so would the next step's preparation."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu"):
         return values.to(device)
     return values.pin_memory().to(device, non_blocking=True)
 
@@ -102,15 +102,69 @@ class Track:
     """``[h rows, conv width - 1]``: the input tokens of that window."""
 
 
+class PrefillChunk:
+    """One row's gated delta-rule graph; zero beta and log-decay preserve state across padding."""
+
+    def __init__(self, chunk: Any, capacity: int, conv: torch.Tensor, temporal: torch.Tensor,
+                 copy_rows: Callable[..., None] | None = None) -> None:
+        self.chunk, self.capacity = chunk, capacity
+        self.copy_rows = copy_rows
+        vh, vd, kd = temporal.shape[-3:]
+        channels = conv.shape[-1]
+        kh = (channels - vh * vd) // (2 * kd)
+        self.x = torch.zeros(capacity, channels, device=conv.device, dtype=conv.dtype)
+        q, k, v = self.x.split((kh * kd, kh * kd, vh * vd), dim=-1)
+        self.qkv = (q.view(1, capacity, kh, kd), k.view(1, capacity, kh, kd), v.view(1, capacity, vh, vd))
+        self.g = torch.zeros(1, capacity, vh, device=conv.device, dtype=torch.float32)
+        self.beta = torch.zeros_like(self.g, dtype=conv.dtype)
+        self.state = (torch.zeros_like(temporal[0, :1]) if copy_rows is None else
+                      temporal.new_zeros((1, vh, kd, vd)).transpose(-1, -2))
+        self.slot = torch.zeros(1, device=conv.device, dtype=torch.int64)
+        self.offsets = torch.tensor([0, capacity], device=conv.device, dtype=torch.int32)
+        self.metadata: list[Any] = []
+        self.graph: Any = None
+        self.output: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+    def forward(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.chunk(*self.qkv, self.g, self.beta, self.state, self.slot, self.offsets,
+                          lengths=[self.capacity], save_intermediate=True, fixed_chunks=self.metadata,
+                          **({"direct_initial": True} if self.copy_rows is not None else {}))
+
+    def replay(self, x: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, states: torch.Tensor,
+               slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.output is not None
+        n = x.shape[0]
+        self.x[:n].copy_(x)
+        self.g[:, :n].copy_(g)
+        self.beta[:, :n].copy_(beta)
+        if n != self.capacity:
+            self.x[n:].zero_()
+            self.g[:, n:].zero_()
+            self.beta[:, n:].zero_()
+        if self.copy_rows is None:
+            torch.index_select(states, 0, slots.to(torch.int64), out=self.state)
+        else:
+            self.copy_rows(states, self.state, slots, None, len(slots))
+        self.graph.replay()
+        out, final, h = self.output
+        if self.copy_rows is None:
+            states.index_copy_(0, slots.to(torch.int64), final)
+        else:
+            self.copy_rows(final, states, None, slots, len(slots))
+        return out[:, :n], final, h[:, :(n + FLA_CHUNK - 1) // FLA_CHUNK]
+
+
 class GDNAttnBackend:
     """``layers.gdn@1``."""
 
-    def __init__(self, kernels: Kernels, states: Any, dtype: str, speculative: bool = False) -> None:
+    def __init__(self, kernels: Kernels, states: Any, dtype: str, speculative: bool = False,
+                 conv_width_first: bool = False) -> None:
         self.kernels = kernels
         self.states = states
         self.speculative = speculative
         """Speculation is on (``spec.algorithm``): the verify step's kernels are resolved too."""
         self.dtype = dtype
+        self.conv_width_first = conv_width_first
         """The activations' dtype (``model.dtype``): some kernels take bf16 / fp16 only, and some want
         the conv state in the activations' dtype."""
         self.forward_metadata: Metadata | None = None
@@ -119,8 +173,23 @@ class GDNAttnBackend:
         """Graph buckets of verify steps (doc/specs/mtp.md), by rows."""
         self.generation = 0
         self.graph_buffers: dict[str, torch.Tensor] = {}
+        self.prefill_chunks: dict[int, PrefillChunk] = {}
+        self.prefill_valid: Callable[[], bool] | None = None
+        self.replay_prefill = False
         self.tracked: set[int] = set()
         """Buckets whose last replay kept states: their mask is cleared before the next one."""
+        self._verify_h2d_cols: dict[int, torch.Tensor] = {}
+        self._verify_h2d_mask: dict[int, torch.Tensor] = {}
+        self._verify_cursor = 0
+        self._deferred_prepare: tuple[PersistentBatch, BatchPlan, PlanKey] | None = None
+
+    def prepare_proposal(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
+        self._deferred_prepare = (batch, plan, key)
+
+    def prepare_target(self) -> None:
+        pending, self._deferred_prepare = self._deferred_prepare, None
+        if pending is not None:
+            self.prepare(*pending)
 
     @property
     def binding(self) -> GraphBinding:
@@ -130,16 +199,19 @@ class GDNAttnBackend:
         tensors = next(d.tensors for d in states if d.kind == KIND)
         _, head_v_dim, head_k_dim = tensors["temporal"][0]
         shape = {"head_k_dim": head_k_dim, "head_v_dim": head_v_dim, "fp32": int(self.dtype == "f32"),
-                 "conv_as_x": int(tensors["conv"][1] == self.dtype)}
+                 "conv_as_x": int(tensors["conv"][1] == self.dtype),
+                 "conv_width_first": int(self.conv_width_first)}
         decode = {"gdn.qkvzba_conv1d_update@1": shape, "gdn.packed_decode@1": shape, "gdn.track_states@1": shape}
         if self.speculative:  # a verify step runs with the decode backend
             decode |= {"gdn.verify_conv1d_update@1": shape, "gdn.verify_recurrent@1": shape,
                        "gdn.commit_states@1": shape}
         return self.kernels.resolve({
-            "prefill": {"gdn.conv1d_fn@1": shape, "gdn.gating@1": shape, "gdn.chunk_delta_rule@1": shape},
+            "prefill": {"gdn.conv1d_fn@1": shape, "gdn.gating@1": shape, "gdn.chunk_delta_rule@1": shape,
+                        **({"gdn.copy_rows@1": shape} if self.conv_width_first else {})},
             "decode": decode})
 
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
+        self.replay_prefill = key.phase == "prefill" and self.prefill_valid is not None and self.prefill_valid()
         mapping = batch.binding.buffers()[f"slots.{KIND}"]
         device = mapping.device
         if key.bucket and plan.draft_tokens:
@@ -225,14 +297,37 @@ class GDNAttnBackend:
                                        f"verify.{size}.track_mask": m.track.mask, f"verify.{size}.track_dst": m.track.dst})
             self.generation += 1
         assert m.track is not None and m.track.mask is not None and m.track.dst is not None
-        m.mamba_cache_indices[n:].fill_(PAD_SLOT)
-        if n:
-            rows = on_device(torch.tensor(list(plan.rows.values()), dtype=torch.int64) + 1, device)
-            m.mamba_cache_indices[:n].copy_(mapping[rows])
         lanes = self._decode_track(batch, plan, size)
         mask, dst = lanes or ([False] * size, [0] * size)
-        m.track.mask.copy_(on_device(torch.tensor(mask), device))
-        m.track.dst.copy_(on_device(torch.tensor(dst, dtype=mapping.dtype), device))
+        if device.type == "npu":
+            # The slot ledger is current before prepare. One host transfer replaces a
+            # gather and separate slot and tracking updates on the graph stream.
+            ids = batch.ids(KIND)
+            slots = [ids[int(r)][0] + 1 if r != -1 else 0 for r in plan.rows.values()]
+            slots += [PAD_SLOT] * (size - n)
+            cols_ring = self._verify_h2d_cols.get(size)
+            mask_ring = self._verify_h2d_mask.get(size)
+            if cols_ring is None or cols_ring.dtype != mapping.dtype or mask_ring is None:
+                cols_ring = self._verify_h2d_cols[size] = torch.empty((8, 2, size), dtype=mapping.dtype, pin_memory=True)
+                mask_ring = self._verify_h2d_mask[size] = torch.empty((8, size), dtype=torch.bool, pin_memory=True)
+            ring_idx = self._verify_cursor % 8
+            self._verify_cursor += 1
+            cols_pin = cols_ring[ring_idx]
+            mask_pin = mask_ring[ring_idx]
+            cols_arr = cols_pin.numpy()
+            cols_arr[0] = slots
+            cols_arr[1] = dst
+            mask_pin.numpy()[:] = mask
+            m.mamba_cache_indices.copy_(cols_pin[0], non_blocking=True)
+            m.track.dst.copy_(cols_pin[1], non_blocking=True)
+            m.track.mask.copy_(mask_pin, non_blocking=True)
+        else:
+            m.mamba_cache_indices[n:].fill_(PAD_SLOT)
+            if n:
+                rows = on_device(torch.tensor(list(plan.rows.values()), dtype=torch.int64) + 1, device)
+                m.mamba_cache_indices[:n].copy_(mapping[rows])
+            m.track.mask.copy_(on_device(torch.tensor(mask), device))
+            m.track.dst.copy_(on_device(torch.tensor(dst, dtype=mapping.dtype), device))
         return m
 
     def _decode_track(self, batch: PersistentBatch, plan: BatchPlan, lanes: int) -> tuple[list[bool], list[int]] | None:
@@ -265,7 +360,7 @@ class GDNAttnBackend:
         for n in lengths:
             starts.append(starts[-1] + n)
             chunks.append(chunks[-1] + (n - 1) // FLA_CHUNK + 1)
-        width = self.states.bind(self.states.pools()[2]).buffers()["conv"].shape[-1]
+        width = self.states.bind(self.states.pools()[2]).buffers()["conv"].shape[-2 if self.conv_width_first else -1]
         final_src: list[int] = []
         final_dst: list[int] = []
         h_src: list[int] = []
@@ -293,11 +388,23 @@ class GDNAttnBackend:
                      dev(h_dst) if h_dst else None, dev([x for w in window for x in w]).view(len(window), width)
                      if window else None)
 
+    def prefill_sample(self, capacity: int) -> PrefillChunk:
+        conv, temporal, _ = self.states.pools()
+        return PrefillChunk(self.kernels("prefill", "gdn.chunk_delta_rule@1"), capacity, conv, temporal,
+                            self.kernels("prefill", "gdn.copy_rows@1"))
+
     def release_graphs(self) -> None:
+        for chunk in self.prefill_chunks.values():
+            chunk.graph.close()
+        self.prefill_chunks.clear()
+        self.prefill_valid, self.replay_prefill = None, False
         self.graph_metadata.clear()
         self.verify_metadata.clear()
         self.graph_buffers.clear()
         self.tracked.clear()
+        self._verify_h2d_cols.clear()
+        self._verify_h2d_mask.clear()
+        self._deferred_verify = None
         self.forward_metadata = None
         self.generation += 1
 
@@ -344,7 +451,8 @@ class GDNAttnBackend:
         t = m.track
         if t is not None and t.h_dst is not None and t.conv_window is not None:
             # the conv state at a position inside the input: the input before it (forward_extend)
-            conv_states[t.h_dst] = mixed_qkv[t.conv_window].transpose(1, 2).to(conv_states.dtype)
+            window = mixed_qkv[t.conv_window]
+            conv_states[t.h_dst] = (window if self.conv_width_first else window.transpose(1, 2)).to(conv_states.dtype)
         mixed_qkv = self.kernels("prefill", "gdn.conv1d_fn@1")(  # _convolve_prefill
             mixed_qkv.transpose(0, 1), conv_weights, bias, activation, conv_states,
             m.has_initial_state, cache_indices, m.query_start_loc,
@@ -355,15 +463,36 @@ class GDNAttnBackend:
         key = key.view(1, actual_seq_len, num_k_heads, head_k_dim)
         value = value.view(1, actual_seq_len, num_v_heads, head_v_dim)
         g, beta = self.kernels("prefill", "gdn.gating@1")(A_log, a, b, dt_bias)  # _prefill_gates
-        core_attn_out, _, h = self.kernels("prefill", "gdn.chunk_delta_rule@1")(query, key, value, g, beta,
-                                                                              ssm_states, cache_indices,
-                                                                              m.query_start_loc)
+        chunk = self.kernels("prefill", "gdn.chunk_delta_rule@1")
+        kwargs = ({"lengths": m.extend_seq_lens_cpu, "save_intermediate": t is not None and t.h_src is not None}
+                  if self.conv_width_first else {})
+        recorded = None
+        if self.replay_prefill and len(m.extend_seq_lens_cpu) == 1:
+            cap = max(FLA_CHUNK, 1 << (actual_seq_len - 1).bit_length())
+            recorded = self.prefill_chunks.get(cap)
+        if recorded is None:
+            core_attn_out, _, h = chunk(query, key, value, g, beta, ssm_states, cache_indices,
+                                        m.query_start_loc, **kwargs)
+        else:
+            core_attn_out, _, h = recorded.replay(mixed_qkv, g, beta, ssm_states, cache_indices)
         if t is not None:  # _track_mamba_state_extend
+            ascend = self.conv_width_first and ssm_states.device.type == "npu"
             if t.h_src is not None and t.h_dst is not None:
-                ssm_states[t.h_dst] = h.squeeze(0)[t.h_src].to(ssm_states.dtype)
+                selected = h.squeeze(0)
+                if ascend:
+                    self.kernels("prefill", "gdn.copy_rows@1")(selected, ssm_states, t.h_src, t.h_dst, len(t.h_src))
+                else:
+                    ssm_states[t.h_dst] = selected[t.h_src].to(ssm_states.dtype)
             if t.final_src is not None and t.final_dst is not None:
-                ssm_states[t.final_dst] = ssm_states[t.final_src]
-                conv_states[t.final_dst] = conv_states[t.final_src]
+                if ascend:
+                    conv_pool, temporal_pool, last = self.states.pools()
+                    if layer == last:
+                        self.kernels("decode", "gdn.track_states@1")(
+                            conv_pool, temporal_pool, t.final_src, torch.ones_like(t.final_src, dtype=torch.bool),
+                            t.final_dst)
+                else:
+                    ssm_states[t.final_dst] = ssm_states[t.final_src]
+                    conv_states[t.final_dst] = conv_states[t.final_src]
         return core_attn_out, z
 
 
@@ -414,7 +543,8 @@ class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
         kernels = Kernels(ctx.use("kernels.catalog@1"), config, "gdn")
         ctx.provide("layers.gdn@1", GDNAttnBackend(kernels, ctx.use("state.gdn.slots@1"), config["model.dtype"],
-                                                   speculative=bool(config["spec.algorithm"])))
+                                                   speculative=bool(config["spec.algorithm"]),
+                                                   conv_width_first=config["gdn.conv_width_first"]))
 
 
 if TYPE_CHECKING:

@@ -34,6 +34,11 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
     hidden_act: str
     mamba_ssm_dtype: str = ""
     """The SSM state dtype the checkpoint asks for, in SGLang's names; empty: none (``mamba2_state_dtype``)."""
+    layer_types: tuple[str, ...] = ()
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    shared_expert_intermediate_size: int = 0
 
     @staticmethod
     def from_hf(raw: dict[str, Any]) -> Qwen3_5TextConfig:
@@ -42,7 +47,7 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
         d = raw.get("text_config", raw)
         rope = d.get("rope_parameters") or d.get("rope_scaling") or {}
         return Qwen3_5TextConfig(
-            vocab_size=d["vocab_size"], hidden_size=d["hidden_size"], intermediate_size=d["intermediate_size"],
+            vocab_size=d["vocab_size"], hidden_size=d["hidden_size"], intermediate_size=d.get("intermediate_size", 0),
             num_hidden_layers=d["num_hidden_layers"], num_attention_heads=d["num_attention_heads"],
             num_key_value_heads=d["num_key_value_heads"],
             head_dim=d.get("head_dim") or d["hidden_size"] // d["num_attention_heads"],
@@ -58,12 +63,20 @@ class Qwen3_5TextConfig(msgspec.Struct, frozen=True):
             tie_word_embeddings=d.get("tie_word_embeddings", False),
             hidden_act=d.get("hidden_act", "silu"),
             mamba_ssm_dtype=d.get("mamba_ssm_dtype") or raw.get("mamba_ssm_dtype") or "",
+            layer_types=tuple(d.get("layer_types") or ()),
+            num_experts=d.get("num_experts", 0), num_experts_per_tok=d.get("num_experts_per_tok", 0),
+            moe_intermediate_size=d.get("moe_intermediate_size", 0),
+            shared_expert_intermediate_size=d.get("shared_expert_intermediate_size", 0),
         )
 
     @property
     def layers_block_type(self) -> list[str]:
-        """``Qwen3NextConfig.layers_block_type``: every ``full_attention_interval``-th layer is full
-        attention, the others linear attention (GDN)."""
+        """Normalize the HF layer schedule, with the periodic schedule for older configs."""
+        if self.layer_types:
+            if len(self.layer_types) != self.num_hidden_layers or set(self.layer_types) - {
+                    "full_attention", "linear_attention"}:
+                raise ValueError("layer_types must specify full or linear attention for every decoder layer")
+            return ["attention" if t == "full_attention" else t for t in self.layer_types]
         return ["attention" if (layer + 1) % self.full_attention_interval == 0 else "linear_attention"
                 for layer in range(self.num_hidden_layers)]
 

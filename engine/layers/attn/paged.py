@@ -38,7 +38,7 @@ with the paged definitions)."""
 
 def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Host ``values`` on ``device`` without waiting for the work queued there (``layers.attn``)."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu"):
         return values.to(device)
     return values.pin_memory().to(device, non_blocking=True)
 

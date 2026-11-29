@@ -58,6 +58,14 @@ python deploy/rsinfer.py complete 'The capital of France is' --run "$QWEN_RUN" -
 
 当前 NPU 配方使用 eager 和默认 128-token KV 页。换成 `--npus 0,1` 可在两个 die 各放一份完整模型，独立接请求。确认输出后可运行流式基准，结束时用 `python deploy/rsinfer.py stop --run "$QWEN_RUN"` 停服。 [Qwen3 基准与输出核对](../doc/2026-11-26-ascend-npu-workflow.md#qwen3-流式基准)
 
+## RSInfer 原生 Qwen3.5 / Qwen3.6 W8A8 MoE
+
+`Qwen3_5MoeForConditionalGeneration` 和 `Qwen3_5MoeForCausalLM` 使用原生文本推理路径。Ascend worker 需要兼容的 TorchNPU、FLA-NPU 和 vLLM Ascend Triton 算子。模型使用 BF16 KV、128 token 的页和 FP32 GDN 递归状态。
+
+检查点有 MTP 层时，可用 `--speculative-algorithm NEXTN --speculative-num-steps 1 --speculative-num-draft-tokens 2` 启用单步预测。两个 910C die 的环境见 [Qwen3.6 MoE Ascend 迭代](../doc/rsi/2026-11-27-qwen36-ascend.md)。五步 MTP 和 HCCL 前缀复用的启动配置及两组 AISBench 成绩见 [第二轮验收](../doc/rsi/2026-11-27-qwen36-ascend-round2.md#50-正式验收)。后续的调度和 kernel 实测见 [双倍吞吐迭代](../doc/rsi/2026-11-27-qwen36-ascend-round3.md)。
+
+在相同 W8A8 目标上使用并行草稿时，用 `--qwen-dflash-model /模型目录/DFlash --speculative-algorithm NEXTN --speculative-num-steps 7 --speculative-num-draft-tokens 8` 选择 8 个验证位置。草稿目录需包含匹配目标的 `config.json` 与 `model.safetensors`。双卡测量采用 `--acl-graph required --graph-buckets 1 2 4 8 --graph-memory-bytes 6442450944`，沿用第二轮的调度、分页和跨副本前缀配置。 [并行草稿实测](../doc/rsi/2026-11-27-qwen36-ascend-round3.md#并行草稿的整网结果)
+
 ## RSInfer 原生 GLM-5.3-Flash
 
 准备完整 W8A8 checkpoint，激活上面的 GLM 环境。下面的命令使用一个 TP8/EP8 调度域，每个 die 一个 worker。函数保留启动参数，供预览、启动及缓存恢复复用。

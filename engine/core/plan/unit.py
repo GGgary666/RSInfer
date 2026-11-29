@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -35,7 +35,8 @@ from core.contracts.records import BatchPlan
 from core.contracts.state import StateDecl
 from core.contracts.tensor import Tensor
 from platforms.base import StaleGraph
-from core.plan.graph import (Dependencies, DraftExtendGraphPlan, DraftGraphPlan, GraphPlan, VerifyGraphPlan,
+from core.plan.graph import (BlockVerifyGraphPlan, Dependencies, DraftExtendGraphPlan, DraftGraphPlan, GraphPlan,
+                             VerifyGraphPlan,
                              buckets, eager_draft_padding_steps, eager_padding_step, eager_verify_padding_step, fetch)
 from unit.runtime.proxy import provision_of
 
@@ -154,6 +155,29 @@ class Plans:
     def set_draft_step(self, step: int) -> None:
         self._draft_step = step
 
+    @property
+    def block_draft(self) -> bool:
+        return getattr(self.eager.model, "block_draft", None) is not None
+
+    def verify_block(self, batch: PersistentBatch, view: BatchPlan, bonus: Tensor, positions: Tensor,
+                     before_target: Callable[[], None] | None = None) -> tuple[Tensor, Tensor]:
+        fits = [b for b in self.verify_graphs if b >= len(view.rows)]
+        if fits and self.deps is not None and self.deps.valid():
+            graph = self.verify_graphs[min(fits)]
+            assert isinstance(graph, BlockVerifyGraphPlan)
+            return graph.run_block(batch, view, bonus, positions, before_target=before_target)
+        if self.required:
+            raise StaleGraph("no ready graph can verify this draft block")
+        if before_target is not None:
+            before_target()
+        for backend in self.eager.backends:
+            backend.prepare(batch, view, PlanKey("decode", 0))
+        model = self.eager.model
+        drafts = model.propose_block(bonus, positions)
+        tokens = torch.cat((bonus[:, None], drafts), dim=1).flatten()
+        every = torch.arange(tokens.shape[0], device=tokens.device)
+        return model.forward_hidden(tokens, positions, every)[0], drafts
+
     def draft(self, batch: PersistentBatch, view: BatchPlan, input_ids: Tensor, positions: Tensor, hidden: Tensor,
               last_index: Tensor) -> tuple[Tensor, Tensor]:
         """The draft model's forward: replayed for a speculative step's decode forwards and its extend
@@ -245,6 +269,10 @@ class Unit:
                 if self.plans.required:
                     raise
                 reason = "the graphs do not fit: " + ". ".join(str(e).split(". ")[:2])
+        if (not reason and resolved["prefill"].get("layers.gdn@1", {}).get("gdn.chunk_delta_rule@1")
+                == "ascend.gdn.chunk_delta_rule@1" and (limit := config["plan.gdn_prefill_graph_tokens"]) > 0):
+            context = self.batch.binding.buffers()["req_to_token"].shape[1]
+            self.record_prefill_chunks(ctx.platform, model.backends["layers.gdn@1"], min(limit, context), budget, build)
         if reason and self.plans.required and not config["holder.sleep"]:  # asleep, nothing runs
             raise ValueError(f"plan.cuda_graph=required: {reason}")
         # No rebuild action: core.deps reloads this unit when one of these changes, or when a unit
@@ -257,6 +285,40 @@ class Unit:
         self.plans.resolved = resolved
         print(f"core.plan: {json.dumps(resolved, sort_keys=True)}", file=sys.stderr, flush=True)
         ctx.provide("plan@1", self.plans)
+
+    def record_prefill_chunks(self, platform: Any, backend: Any, limit: int, budget: int,
+                              build: dict[str, Any]) -> None:
+        """Record single-row GDN buckets while paused. Each can release its own graph pool."""
+        device = self.plans.device
+        device_api = torch.get_device_module(device)
+        before = device_api.memory_reserved(device)
+        kept = build["kept_bytes"]
+        for power in reversed(range(6, limit.bit_length())):
+            size = 1 << power
+            sample: Any = None
+            try:
+                recorder = platform.graph()
+                sample = backend.prefill_sample(size)
+                with recorder.warmup():
+                    sample.forward()
+                with recorder.capture() as graph:
+                    sample.output = sample.forward()
+                sample.graph = graph
+                device_api.empty_cache()
+                if kept + device_api.memory_reserved(device) - before <= budget:
+                    backend.prefill_chunks[size] = sample
+                    continue
+            except (MemoryError, torch.OutOfMemoryError):
+                pass
+            if sample is not None and sample.graph is not None:
+                sample.graph.close()
+            del sample
+            device_api.empty_cache()
+        if backend.prefill_chunks:
+            assert self.plans.deps is not None
+            backend.prefill_valid = self.plans.deps.valid
+        build["gdn_prefill_buckets"] = sorted(backend.prefill_chunks)
+        build["kept_bytes"] = kept + device_api.memory_reserved(device) - before
 
     def record(self, sizes: Sequence[int], budget: int, recorder: Any) -> tuple[str, dict[str, Any]]:
         """Record a graph per bucket, or say why none is recorded. All or none: a failure frees
@@ -273,26 +335,29 @@ class Unit:
         # steps share, eager ones included: that is not the graphs', stays when they are closed,
         # and is there before their memory is counted, on a cold start as after a reload.
         steps = int(getattr(self.model, "draft_tokens", 0))  # speculation: verify steps are replayed instead
+        block = self.plans.block_draft
+        verify_plan = BlockVerifyGraphPlan if block else VerifyGraphPlan
         attention = self.plans.attention
         hidden = self.batch.binding.buffers()["spec.hidden"][:1] if steps else None
         with recorder.warmup(), self.catalog.recording() as used:
             if steps:
                 assert hidden is not None
                 eager_verify_padding_step(self.batch, self.model, self.backends, stores, device, steps)
-                eager_draft_padding_steps(self.batch, self.model, attention, stores, device, steps, hidden.clone())
+                if not block:
+                    eager_draft_padding_steps(self.batch, self.model, attention, stores, device, steps, hidden.clone())
             else:
                 eager_padding_step(self.batch, self.model, self.backends, stores, device)
         uncapturable = sorted(s for s in used if not self.catalog.describe(s).capturable)
         if uncapturable:
             return f"uncapturable decode kernels: {uncapturable}", {}
-        graphs: dict[int, Any] = {size: VerifyGraphPlan(size, steps, device, self.backends) if steps
+        graphs: dict[int, Any] = {size: verify_plan(size, steps, device, self.backends) if steps
                                   else GraphPlan(size, device, self.backends) for size in sorted(sizes, reverse=True)}
         drafts: dict[int, DraftGraphPlan] = ({size: DraftGraphPlan(size, self.model.hidden_size, hidden.dtype, device, attention)
-                                              for size in graphs} if steps > 2 and hidden is not None else {})
+                                              for size in graphs} if steps > 2 and hidden is not None and not block else {})
         share_index = any(getattr(b, "mtp_share_index", False) for b in attention)
         draft_reuse: dict[int, DraftGraphPlan] = (
             {size: DraftGraphPlan(size, self.model.hidden_size, hidden.dtype, device, attention, reuse_index=True)
-             for size in graphs} if steps > 3 and hidden is not None and share_index else {})
+             for size in graphs} if steps > 3 and hidden is not None and share_index and not block else {})
         seconds: dict[str, float] = {}
         before = 0
         try:
@@ -300,7 +365,7 @@ class Unit:
                 # Only a graph of one lane can be held to the eager logits (GraphPlan.capture):
                 # with no such bucket, record one for the check alone, and have the backends
                 # drop what they keep for it (they hold no other bucket yet).
-                probe: Any = VerifyGraphPlan(1, steps, device, self.backends) if steps else GraphPlan(1, device, self.backends)
+                probe: Any = verify_plan(1, steps, device, self.backends) if steps else GraphPlan(1, device, self.backends)
                 try:
                     probe.capture(self.batch, self.model, stores, recorder)
                 finally:
@@ -314,7 +379,7 @@ class Unit:
             for size, graph in graphs.items():
                 started = time.perf_counter()
                 graph.capture(self.batch, self.model, stores, recorder)
-                if steps:  # its draft extend runs on its metadata and its output: right after it
+                if steps and not block:  # its draft extend runs on its metadata and its output: right after it
                     graph.extend = DraftExtendGraphPlan(graph, attention)
                     graph.extend.capture(self.batch, self.model, stores, recorder)
                 if size in drafts:

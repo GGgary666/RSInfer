@@ -72,6 +72,7 @@ DEFINITIONS: tuple[tuple[str, str, KernelFn, Tolerance, bool], ...] = (
     ("gdn.commit_states@1", "every layer's state after a row's accepted step into its slot, and the one at a "
      "tracking boundary into the tracking slot (scatter_mamba_states_after_mtp_verify)", spec.commit_states,
      Tolerance(), True),
+    ("gdn.copy_rows@1", "copy the selected recurrent-state rows", spec.copy_rows, Tolerance(), True),
     ("spec.accept@1", "the drafts a chain verify accepts: greedy, or target-only speculative sampling with coins "
      "from (seed, position) (verify_tree_greedy, tree_speculative_sampling_target_only)", spec.accept, Tolerance(),
      False),

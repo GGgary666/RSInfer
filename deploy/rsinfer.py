@@ -224,10 +224,15 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     model = Path(args.model).resolve()
     cfg = read_config(model)
     recipe = recipe_for(cfg)
-    args.device = args.device or getattr(recipe, "DEFAULT_DEVICE", "cuda")
-    if args.device == "npu" and recipe not in (qwen3, glm53_native):
+    qwen_moe = recipe is qwen38 and qwen38.is_moe(cfg)
+    args.device = args.device or ("npu" if qwen_moe else getattr(recipe, "DEFAULT_DEVICE", "cuda"))
+    if args.device == "npu" and recipe not in (qwen3, glm53_native) and not qwen_moe:
         raise SystemExit(f"{recipe.NAME} has no native Ascend recipe")
-    args.page_size = args.page_size or recipe.PAGE_SIZE
+    if args.qwen_dflash_model and not qwen_moe:
+        raise SystemExit("--qwen-dflash-model requires a Qwen MoE target")
+    args.page_size = args.page_size or (128 if qwen_moe else recipe.PAGE_SIZE)
+    if qwen_moe and args.served_model_name is None:
+        args.served_model_name = model.name
     if args.cuda_graph is None:
         args.cuda_graph = "required" if recipe is glm53_native else "off"
     workers = worker_units(args.source, recipe)
@@ -253,7 +258,10 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
     mesh = {"dp": ranks} if ranks > 1 else {"tp": 1}
     if recipe is glm53_native:
         mesh = glm53_native.mesh(args)
-    worker_env = (glm53_native.worker_env(args.glm_moe_backend) if recipe is glm53_native and ascend
+    elif qwen_moe:
+        mesh = qwen38.moe_mesh(args)
+    worker_env = (qwen38.moe_worker_env(mesh.get("tp", 1)) if qwen_moe and ascend
+                  else glm53_native.worker_env(args.glm_moe_backend) if recipe is glm53_native and ascend
                   else dict(getattr(recipe, "WORKER_ENV", {})) if cuda else {})
     topology = Topology(
         hosts=[HostSpec(host, args.control_host, str(run / HOST / "snapshots"))],

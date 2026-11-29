@@ -4,11 +4,17 @@ deltas, its Resync answers and its tables."""
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
 from core.contracts.columns import Column, ragged
+from core.contracts.plan import PlanKey
 from core.contracts.records import AddedRow, BatchPlan, RowDelta, StateAssign, StateOps
+from core.kernels.unit import KernelCatalog
+from layers.attn.blocks import BlockAttnBackend
+from layers.solutions import Kernels
 from models.qwen38.config import Qwen3_5TextConfig as Config
 from models.qwen38.unit import states
 from platforms.torch_eager import TorchEagerPlatform
@@ -115,6 +121,68 @@ def test_the_batch_applies_deltas_into_req_to_token_and_answers_resync() -> None
 
 def kv_pages(row: int, items: list[int]) -> StateOps:
     return StateOps([StateAssign("kv.paged", Column.of("i32", [row]), *ragged("i32", [items]))])
+
+
+def test_graph_block_table_reuse_updates_slots_and_refreshes_changed_pages() -> None:
+    batch = PersistentBatch(TorchEagerPlatform(), 4, 16, 4)
+    batch.apply(RowDelta([AddedRow(0, 10)], full=True), kv_pages(0, [3, 4]))
+    kernels = Kernels(KernelCatalog([]), {"attn.backend": "auto", "attn.prefill_backend": "",
+                                        "attn.decode_backend": ""}, "attn")
+    backend = BlockAttnBackend(kernels, None, 4)
+
+    def prepare(position: int) -> None:
+        step = BatchPlan(Column.of("i32", [0]), Column.of("i32", [1]), Column.of("i32", [position]),
+                         Column.of("i64", [7]), Column.of("u8", [0]), "decode", 0)
+        backend.prepare(batch, step, PlanKey("decode", 2))
+
+    prepare(2)
+    metadata = backend.metadata
+    assert metadata is not None and metadata.blocks.tolist() == [[4, 0, 0, 0], [0, 0, 0, 0]]
+    version = metadata.blocks._version
+    prepare(3)
+    assert backend.metadata is metadata and metadata.blocks._version == version
+    assert metadata.slots.tolist() == [19, -1] and metadata.lengths == [4, 1]
+    prepare(4)
+    assert metadata.blocks.tolist() == [[4, 5, 0, 0], [0, 0, 0, 0]]
+    batch.apply(RowDelta([AddedRow(0, 11)], full=True), kv_pages(0, [2, 5]))
+    prepare(4)
+    assert metadata.blocks.tolist() == [[3, 6, 0, 0], [0, 0, 0, 0]] and metadata.slots.tolist() == [24, -1]
+
+
+def test_block_proposal_waits_before_launch_and_updates_each_attention_stage() -> None:
+    batch = PersistentBatch(TorchEagerPlatform(), 4, 16, 4)
+    batch.apply(RowDelta([AddedRow(0, 10)], full=True), kv_pages(0, [2, 5]))
+    kernels = Kernels(KernelCatalog([]), {"attn.backend": "auto", "attn.prefill_backend": "",
+                                        "attn.decode_backend": ""}, "attn")
+    backend = BlockAttnBackend(kernels, None, 4)
+    view = BatchPlan(Column.of("i32", [0]), Column.of("i32", [2]), Column.of("i32", [3]),
+                     Column.of("i64", []), Column.of("u8", [0]), "decode", 0, 2)
+    key = PlanKey("decode", 2)
+    backend.prepare(batch, view, key)
+    m = backend.metadata
+    assert m is not None and m.graph is not None
+    first, tail_window, tail_full, target = Mock(), Mock(), Mock(), Mock()
+    m.graph.update(tasks=target, block_draft={
+        (0, 128, True): {"tasks": first},
+        (1, 128, True): {"tasks": tail_window},
+        (1, None, False): {"tasks": tail_full},
+    })
+
+    backend.prepare_proposal(batch, view, key)
+    lengths = [5, 2]
+    target.wait_previous.assert_called_once_with(lengths)
+    tail_window.wait_previous.assert_called_once_with(lengths)
+    first.update_group.assert_called_once_with(lengths, [first])
+    tail_window.update_group.assert_not_called()
+    target.update_group.assert_not_called()
+    backend.prepare_remainder()
+    tail_window.update_group.assert_called_once_with(lengths, [tail_window, tail_full], ordered=True)
+    backend.prepare_target()
+    target.update_group.assert_called_once_with(lengths, [target], ordered=True)
+
+    backend.prepare(batch, view, key)
+    target.update.assert_called_once_with(lengths)
+    first.update_group.assert_called_with(lengths, [first, tail_window, tail_full])
 
 
 def test_the_speculation_tables_are_kept_when_asked_again_and_made_again_when_their_shape_changed() -> None:

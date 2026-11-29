@@ -219,6 +219,9 @@ class VerifyGraphPlan:
             self.graph.close()
         self.graph, self.output, self.extend = None, None, None
 
+    def _forward(self, model: Any) -> tuple[Tensor, Tensor]:
+        return model.forward_hidden(self.inputs, self.positions, self.every)
+
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> tuple[torch.Tensor, torch.Tensor]:
         for store in stores:
             store.clear(store.scratch())
@@ -227,7 +230,7 @@ class VerifyGraphPlan:
         # Not inference mode: FlashInfer's prefill wrapper allocates buffers at its first forward that
         # each later plan, outside inference mode, writes into.
         with torch.no_grad():
-            return model.forward_hidden(self.inputs, self.positions, self.every)
+            return self._forward(model)
 
     def capture(self, batch: PersistentBatch, model: Any, stores: Sequence[Any], recorder: Any) -> None:
         """As ``GraphPlan.capture``: a warm-up eager forward, the capture, a replay. Not held to the eager
@@ -241,11 +244,99 @@ class VerifyGraphPlan:
                 store.clear(store.scratch())
         # The verify outputs and their shared graph pool are used by the draft extend graph.
         with torch.no_grad(), recorder.capture() as graph:
-            self.output = model.forward_hidden(self.inputs, self.positions, self.every)
+            self.output = self._forward(model)
         self.graph = graph
         with recorder.warmup():
             graph.replay()
         assert self.output is not None
+
+
+class BlockVerifyGraphPlan(VerifyGraphPlan):
+    """Pipeline the attention updates for the proposal and target across captured model stages."""
+
+    def __init__(self, size: int, steps: int, device: torch.device, backends: Sequence[Backend]) -> None:
+        super().__init__(size, steps, device, backends)
+        self.bonus = torch.zeros(size, dtype=torch.int64, device=device)
+        self.drafts: Tensor | None = None
+        self.proposal_graph: Any = None
+        self.remainder_graph: Any = None
+        self.proposal_state: Any = None
+
+    def capture(self, batch: PersistentBatch, model: Any, stores: Sequence[Any], recorder: Any) -> None:
+        with recorder.warmup():
+            self.padded(batch, model, stores)
+            for store in stores:
+                store.clear(store.scratch())
+        staged = hasattr(model, "propose_first") and hasattr(model, "propose_last")
+        with torch.no_grad(), recorder.capture() as proposal:
+            if staged:
+                self.proposal_state = model.propose_first(self.bonus, self.positions)
+            else:
+                self._store_drafts(model.propose_block(self.bonus, self.positions))
+        self.proposal_graph = proposal
+        with recorder.warmup():
+            proposal.replay()
+        if staged:
+            with torch.no_grad(), recorder.capture() as remainder:
+                self._store_drafts(model.propose_last(self.proposal_state, self.size))
+            self.remainder_graph = remainder
+            with recorder.warmup():
+                proposal.replay()
+                remainder.replay()
+        with torch.no_grad(), recorder.capture() as target:
+            self.output = model.forward_hidden(self.inputs, self.positions, self.every)
+        self.graph = target
+        with recorder.warmup():
+            proposal.replay()
+            if self.remainder_graph is not None:
+                self.remainder_graph.replay()
+            target.replay()
+
+    def _store_drafts(self, drafts: Tensor) -> None:
+        self.drafts = drafts
+        self.inputs.copy_(torch.cat((self.bonus[:, None], drafts), dim=1).flatten())
+
+    def close(self) -> None:
+        super().close()
+        if self.proposal_graph is not None:
+            self.proposal_graph.close()
+        if self.remainder_graph is not None:
+            self.remainder_graph.close()
+        self.proposal_graph, self.remainder_graph, self.drafts, self.proposal_state = None, None, None, None
+
+    def _forward(self, model: Any) -> tuple[Tensor, Tensor]:
+        drafts: Tensor = model.propose_block(self.bonus, self.positions)
+        tokens = torch.cat((self.bonus[:, None], drafts), dim=1).flatten()
+        return model.forward_hidden(tokens, self.positions, self.every)
+
+    def run_block(self, batch: PersistentBatch, view: BatchPlan, bonus: Tensor, positions: Tensor,
+                  before_target: Callable[[], None] | None = None) -> tuple[Tensor, Tensor]:
+        n = len(view.rows)
+        if view.draft_tokens != self.steps or not 0 < n <= self.size:
+            raise ValueError("block verify shape does not match its graph")
+        for backend in self.backends:
+            prepare = getattr(backend, "prepare_proposal", backend.prepare)
+            prepare(batch, view, PlanKey("decode", self.size))
+        tokens = n * self.steps
+        self.bonus[:n].copy_(bonus)
+        self.positions[:tokens].copy_(positions)
+        if n < self.size:
+            self.bonus[n:].zero_()
+            self.positions[tokens:].copy_(self.padding_positions[tokens:])
+        self.proposal_graph.replay()
+        if self.remainder_graph is not None:
+            for backend in self.backends:
+                if (prepare_remainder := getattr(backend, "prepare_remainder", None)) is not None:
+                    prepare_remainder()
+            self.remainder_graph.replay()
+        if before_target is not None:
+            before_target()
+        for backend in self.backends:
+            if (prepare_target := getattr(backend, "prepare_target", None)) is not None:
+                prepare_target()
+        self.graph.replay()
+        assert self.output is not None and self.drafts is not None
+        return self.output[0][:tokens], self.drafts[:n]
 
 
 def eager_verify_padding_step(batch: PersistentBatch, model: Any, backends: Sequence[Backend], stores: Sequence[Any],

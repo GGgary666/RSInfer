@@ -177,13 +177,13 @@ class AttnBackend:
 
     @property
     def binding(self) -> GraphBinding:
-        return GraphBinding(self.native.generation + self.paged.generation,
-                            {**self.native.graph_buffers, **self.paged.graph_buffers})
+        return GraphBinding(self.native.generation + self.paged.generation + self.blocks.binding.generation,
+                            {**self.native.graph_buffers, **self.paged.graph_buffers, **self.blocks.binding.tensors})
 
     def release_graphs(self) -> None:
         self.native.release_graphs()
         self.paged.release_graphs()
-        self.blocks.metadata = None
+        self.blocks.release_graphs()
 
     def resolve(self, states: Sequence[StateDecl]) -> Mapping[str, Mapping[str, str]]:
         shape_k, dtype_k = next(d.tensors["k"] for d in states if d.kind == KIND)
@@ -194,7 +194,7 @@ class AttnBackend:
         calls: dict[str, dict[str, dict[str, int]]] = {}
         for phase in PHASES:
             block_shape = {**shape, "page_size": shape_k[0], "decode": int(phase == "decode")}
-            if not self.speculative and self._blocked(phase, block_shape):
+            if self._blocked(phase, block_shape):
                 self.backends[phase] = self.blocks
                 calls[phase] = {"kv.store@1": block_shape, BLOCK_PAGED: block_shape}
                 continue
@@ -238,6 +238,32 @@ class AttnBackend:
     def forward(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int,
                 num_kv_heads: int, head_dim: int, scaling: float) -> torch.Tensor:
         return self.active.forward(layer, q, k, v, num_heads, num_kv_heads, head_dim, scaling)
+
+    def write_block_context(self, layer: int, k: torch.Tensor, v: torch.Tensor) -> None:
+        if self.active is not self.blocks:
+            raise RuntimeError("block proposals require the paged block attention backend")
+        self.blocks.write_block_context(layer, k, v)
+
+    def prepare_proposal(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
+        self.active = self.backends["decode"]
+        if isinstance(self.active, BlockAttnBackend):
+            self.active.prepare_proposal(batch, plan, key)
+        else:
+            self.active.prepare(batch, plan, key)
+
+    def prepare_remainder(self) -> None:
+        if isinstance(self.active, BlockAttnBackend):
+            self.active.prepare_remainder()
+
+    def prepare_target(self) -> None:
+        if isinstance(self.active, BlockAttnBackend):
+            self.active.prepare_target()
+
+    def forward_block_draft(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                            window: int | None, causal: bool, stage: int = 0) -> torch.Tensor:
+        if self.active is not self.blocks:
+            raise RuntimeError("block proposals require the paged block attention backend")
+        return self.blocks.forward_block_draft(layer, q, k, v, window, causal, stage)
 
 
 class Unit:

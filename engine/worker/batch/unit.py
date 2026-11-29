@@ -31,7 +31,7 @@ def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Host ``values`` on ``device`` without waiting for the work queued there: from pinned memory,
     ``non_blocking``, as SGLang's ``ForwardBatch`` copies its inputs. A blocking copy would wait
     for the step still running, and so would the next step's preparation."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu"):
         return values.to(device)
     return values.pin_memory().to(device, non_blocking=True)
 """The kind whose items are pages of ``page_size`` token slots; every other kind is one item per row."""
@@ -296,7 +296,7 @@ class PersistentBatch:
             self.rows[r].has_previous = True
 
     def record_dev(self, rows: Sequence[int], index_plus1: torch.Tensor, tokens: torch.Tensor) -> None:
-        self.tensors["last_token"][index_plus1] = tokens.to(torch.int64)
+        self.tensors["last_token"].index_copy_(0, index_plus1, tokens.to(torch.int64))
         for r in rows:
             self.rows[r].has_previous = True
 

@@ -22,6 +22,11 @@ from core.ipc.config import IpcTunables
 from core.ipc.stream import ShmReader, ShmWriter, StreamClosed
 
 
+def bulk_record(index: int) -> bytes:
+    prefix = index.to_bytes(8, "little")
+    return prefix + prefix[:1] * ((index * 6151) % 65521)
+
+
 def writer_main() -> None:
     """A standalone child has its own resource tracker, as engine processes do."""
     writer = ShmWriter(sys.argv[1], IpcTunables(heartbeat_interval_s=0.02, peer_timeout_s=5.0))
@@ -32,7 +37,11 @@ def writer_main() -> None:
             if command.get("close"):
                 break
             try:
-                writer.write(bytes.fromhex(command["data"]), timeout=command["timeout"])
+                if "count" in command:
+                    for index in range(command["count"]):
+                        writer.write(bulk_record(index), timeout=command["timeout"])
+                else:
+                    writer.write(bytes.fromhex(command["data"]), timeout=command["timeout"])
             except (TimeoutError, ValueError) as error:
                 print(json.dumps({"error": type(error).__name__}), flush=True)
             else:
@@ -58,10 +67,13 @@ class RingPair:
             self.close()
             raise
 
-    def start_write(self, data: bytes, timeout: float = 0.5) -> None:
+    def command(self, message: dict[str, Any]) -> None:
         assert self.child.stdin is not None
-        self.child.stdin.write((json.dumps({"data": data.hex(), "timeout": timeout}) + "\n").encode())
+        self.child.stdin.write((json.dumps(message) + "\n").encode())
         self.child.stdin.flush()
+
+    def start_write(self, data: bytes, timeout: float = 0.5) -> None:
+        self.command({"data": data.hex(), "timeout": timeout})
 
     def reply(self, timeout: float = 2.0) -> dict[str, Any]:
         assert self.child.stdout is not None
@@ -170,3 +182,15 @@ def test_oversized_record_is_rejected_without_losing_queued_data(ring: RingPair)
     assert ring.reply() == {"error": "ValueError"}
     assert ring.reader.read(timeout=1) == b"queued"
     assert ring.reader.read(timeout=0.02) is None
+
+
+def test_published_records_are_complete_while_the_writer_keeps_advancing() -> None:
+    pair = RingPair(1 << 18)
+    try:
+        count = 4096
+        pair.command({"count": count, "timeout": 5.0})
+        for index in range(count):
+            assert pair.reader.read(timeout=5.0) == bulk_record(index), index
+        assert pair.reply() == {"written": True}
+    finally:
+        pair.close()

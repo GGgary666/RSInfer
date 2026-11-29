@@ -252,6 +252,25 @@ def test_independent_domains_retire_while_a_peer_is_busy() -> None:
         assert served(b, 0) == {1} and served(b, 1) == {2}
 
 
+@pytest.mark.parametrize(("prompt_tokens", "decode_steps"), [(3, 3), (16, 0)])
+def test_independent_prefill_interval_bounds_the_wait(prompt_tokens: int, decode_steps: int) -> None:
+    cfg = {**TWO, "sched.independent_domains": True, "sched.prefill_interval": 3}
+    first = [request(1, [1, 2], 20), request(2, [3, 4], 20)]
+    waiting = request(3, list(range(20, 20 + prompt_tokens)), 4)
+    with bed(config=cfg, max_batch=2, token_budget=32, delay_s=0.002) as b:
+        b.client.send(first)
+        b.run_until(lambda: all(len(b.client.outputs[r.request].tokens) >= 2 for r in first))
+        before = b.engine.table.last_submitted
+        b.client.send([waiting])
+        b.run_until(b.finished(1, 2, 3))
+        check(b, [*first, waiting])
+
+        rank, = (i for i in range(2) if waiting.request in served(b, i))
+        plans = b.workers[rank].fixture.plans_seen
+        admitted = next(epoch for epoch, _, delta in plans if any(a.request == waiting.request for a in delta.added))
+        assert [plan.phase for epoch, plan, _ in plans if before < epoch < admitted] == ["decode"] * decode_steps
+
+
 def test_independent_domains_keep_speculative_rows_in_order() -> None:
     spec_cfg = {**TWO, "sched.independent_domains": True, "spec.algorithm": "eagle", "spec.num_draft_tokens": 4}
     sreqs = [request(1, [5, 6, 7, 8, 9], 17), request(2, list(range(1, 30)), 9), request(3, [3, 1, 4], 21)]

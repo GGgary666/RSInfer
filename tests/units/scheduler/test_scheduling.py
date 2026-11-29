@@ -468,6 +468,26 @@ def test_with_the_prefix_cache_a_token_budget_that_is_not_a_multiple_of_the_page
         check(b, [r])
 
 
+def test_prefill_batches_multiple_requests_with_a_per_request_limit() -> None:
+    with bed(ranks=1, token_budget=8, capacity={"kv.paged": 64, "gdn.slots": 16},
+             config={"alloc.radix_cache": True, "policy.max_chunk_tokens": 4}) as b:
+        reqs = [request(1, list(range(1, 14)), 3), request(2, list(range(15, 27)), 3)]
+        b.client.send(reqs)
+        b.run_until(b.finished(1, 2))
+        chunks = [tuple(plan.num_tokens.values()) for _, plan, _ in b.workers[0].fixture.plans_seen
+                  if plan.phase == "prefill"]
+        assert (4, 4) in chunks
+        assert sum(sum(chunk) for chunk in chunks) == 25
+        assert all(max(chunk) <= 4 and sum(chunk) <= 8 for chunk in chunks)
+        check(b, reqs)
+
+
+def test_prefill_limit_below_a_radix_page_is_refused() -> None:
+    with pytest.raises(Exception, match="policy.max_chunk_tokens must be at least the radix page size"):
+        with bed(ranks=1, token_budget=8, config={"alloc.radix_cache": True, "policy.max_chunk_tokens": 2}):
+            pass
+
+
 def positions(b: Bed, rid: int, rank: int = 0) -> list[int]:
     """Where each plan rank ``rank`` was sent started request ``rid``, run or refused."""
     owner: dict[int, int] = {}

@@ -289,6 +289,7 @@ class Scheduler:
                  overlap_lead_s: Callable[[], float] = lambda: 0.0,
                  prefill_coalesce_s: Callable[[], float] = lambda: 0.0,
                  prefill_interval: Callable[[], int] = lambda: 0,
+                 prefill_heavy_hold: Callable[[], int] = lambda: 0,
                  prefill_occupancy_target: Callable[[], int] = lambda: 0,
                  balance_prefill: Callable[[], bool] = lambda: False,
                  prefix_peer: Callable[[], bool] = lambda: False,
@@ -323,6 +324,7 @@ class Scheduler:
         self.overlap_lead_s = overlap_lead_s
         self.prefill_coalesce_s = prefill_coalesce_s
         self.prefill_interval = prefill_interval
+        self.prefill_heavy_hold = prefill_heavy_hold
         self.prefill_occupancy_target = prefill_occupancy_target
         self.balance_prefill = balance_prefill
         self.prefix_peer = prefix_peer
@@ -333,6 +335,7 @@ class Scheduler:
         self._decode_step_s: float = 0.012
         self._prefill_tok_s: float = 56000.0
         self._decode_streak: int = 0
+        self._domain_prefill_wait = [0] * len(self.domains)
         self._coalesce_since: float | None = None
         self._defer_until: float | None = None
         self.flights: deque[Flight] = deque()
@@ -1561,6 +1564,7 @@ class Scheduler:
         if not kinds:
             self._coalesce_since = None
             self._decode_streak = 0
+            self._domain_prefill_wait = [0] * len(self.domains)
             return False
         if self.prefix_peer() and len(views) >= 2:
             if not self.flights:
@@ -1583,6 +1587,8 @@ class Scheduler:
             self._coalesce_since = None
 
         batch = self.settings.max_batch
+        interval = self.prefill_interval()
+        target = self.prefill_occupancy_target()
         planned_any = False
         for domain in range(len(self.domains)):
             if not self._domain_can_plan(domain):
@@ -1594,19 +1600,33 @@ class Scheduler:
                     break
             view = views[domain]
             if not (view.waiting or view.prefilling or view.decoding):
+                self._domain_prefill_wait[domain] = 0
                 continue
+            waiting, prefilling = view.waiting, view.prefilling
+            hold_prefill = False
+            if interval > 0 and view.decoding and (waiting or prefilling):
+                limit = interval
+                if target > 0:
+                    active = min(target, len(view.decoding))
+                    limit = (interval * active + target - 1) // target
+                backlog = sum(c.prompt - c.planned for c in (*waiting, *prefilling))
+                heavy = max(0, self.prefill_heavy_hold())
+                wait_limit = limit if backlog < self.settings.token_budget // 2 else min(limit, heavy)
+                hold_prefill = backlog > 0 and self._domain_prefill_wait[domain] < wait_limit
+            if hold_prefill:
+                waiting, prefilling = [], []
             epoch = max(self.table.last_submitted, 0) + 1
             step = _Step(epoch, domain * batch)
             try:
                 free = ([row for row in range(step.base, step.base + batch)
                          if row not in {r.row for r in self.table.entries() if r.row is not None}]
-                        if view.waiting else [])
-                takes = self._decide(view.waiting, view.prefilling, view.decoding, view.free_rows)
+                        if waiting else [])
+                takes = self._decide(waiting, prefilling, view.decoding, view.free_rows)
                 if self.settings.draft_tokens and any(kinds[t.request][0] != "decoding" for t in takes):
                     takes = [t for t in takes if kinds[t.request][0] != "decoding"]
                 refused = self._carry_out(step, takes, kinds, tokens, free)
                 if not step.rows and refused:
-                    takes = self._decide([], view.prefilling, view.decoding, view.free_rows)
+                    takes = self._decide([], prefilling, view.decoding, view.free_rows)
                     self._carry_out(step, takes, kinds, tokens, free)
                 if not step.rows:
                     self._rollback_step(step)
@@ -1615,6 +1635,7 @@ class Scheduler:
             except BaseException:
                 self._rollback_step(step)
                 raise
+            self._domain_prefill_wait[domain] = self._domain_prefill_wait[domain] + 1 if hold_prefill else 0
             planned_any = True
         if planned_any:
             self._coalesce_since = None
@@ -1672,7 +1693,11 @@ class Scheduler:
             all_have_prefill = min_prefill_toks > 0
             all_saturated = min_prefill_toks >= max(1, (budget * 3) // 4)
             all_point = max(12, interval // 4)
-            if self._decode_streak == 0:
+            heavy = max(0, self.prefill_heavy_hold())
+            if heavy > 0 and len(views) == 1:
+                wait_limit = interval if min_prefill_toks < budget // 2 else min(interval, heavy)
+                hold_prefill = self._decode_streak < wait_limit
+            elif self._decode_streak == 0:
                 if not all_have_prefill:
                     hold_prefill = True
             elif self._decode_streak < interval:

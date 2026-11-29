@@ -24,11 +24,13 @@ record just returned. The process host keeps such readers for its units
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import math
 import os
 import secrets
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -132,13 +134,35 @@ def _pad(n: int) -> int:
     return (n + 7) & ~7
 
 
+class _AtomicCounters:
+    def __init__(self) -> None:
+        # Keep the GIL while referring to the mapping. A heartbeat and close
+        # run on separate threads in the same process.
+        atomic = ctypes.PyDLL("libatomic.so.1")
+        self._load = atomic["__atomic_load_8"]
+        self._load.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        self._load.restype = ctypes.c_uint64
+        self._store = atomic["__atomic_store_8"]
+        self._store.argtypes = (ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int)
+        self._store.restype = None
+
+    def load(self, address: int) -> int:
+        return int(self._load(address, 2))  # __ATOMIC_ACQUIRE
+
+    def store(self, address: int, value: int) -> None:
+        self._store(address, value, 3)  # __ATOMIC_RELEASE
+
+
+_ATOMIC_COUNTERS = _AtomicCounters() if sys.platform == "linux" and os.uname().machine == "aarch64" else None
+
+
 class _Ring:
     """A single-producer single-consumer byte ring in a shared-memory segment.
 
     The producer writes the payload, then the length, then publishes ``head``;
-    the consumer reads ``head`` before the length and payload. 8-byte aligned
-    stores are single instructions on x86-64, which keeps this sound for v0;
-    the ring is a first candidate for a Rust rewrite.
+    the consumer reads ``head`` before the length and payload, and publishes
+    ``tail`` after copying them. Acquire/release on AArch64 also orders these
+    accesses between processes on different cores.
     """
 
     def __init__(self, shm: SharedMemory, owner: bool) -> None:
@@ -146,6 +170,7 @@ class _Ring:
         self.shm = shm
         self.buf: memoryview = shm.buf
         self.owner = owner
+        self._address = ctypes.addressof(ctypes.c_char.from_buffer(self.buf)) if _ATOMIC_COUNTERS else 0
         self.capacity = self.u64(_O_CAP)
 
     @classmethod
@@ -168,9 +193,14 @@ class _Ring:
         return ring
 
     def u64(self, off: int) -> int:
+        if _ATOMIC_COUNTERS is not None and off in (_O_HEAD, _O_TAIL):
+            return _ATOMIC_COUNTERS.load(self._address + off)
         return struct.unpack_from("<Q", self.buf, off)[0]
 
     def set_u64(self, off: int, v: int) -> None:
+        if _ATOMIC_COUNTERS is not None and off in (_O_HEAD, _O_TAIL):
+            _ATOMIC_COUNTERS.store(self._address + off, v)
+            return
         struct.pack_into("<Q", self.buf, off, v)
 
     def f64(self, off: int) -> float:

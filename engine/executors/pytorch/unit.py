@@ -44,7 +44,7 @@ def on_device(values: torch.Tensor, device: torch.device) -> torch.Tensor:
     """Host ``values`` on ``device`` without waiting for the work queued there: from pinned memory,
     ``non_blocking``, as SGLang's ``ForwardBatch`` copies its inputs. A blocking copy would wait
     for the step still running, and so would the next step's preparation."""
-    if device.type != "cuda":
+    if device.type not in ("cuda", "npu"):
         return values.to(device)
     return values.pin_memory().to(device, non_blocking=True)
 
@@ -57,11 +57,13 @@ class Mark:
     is passed when the device gets there; on the CPU, where that work runs inside ``submit``, the
     host clock when it is made."""
 
-    def __init__(self, device: torch.device, event: torch.cuda.Event | None = None) -> None:
-        self.event = (event if event is not None else torch.cuda.Event(enable_timing=True)) if device.type == "cuda" else None
+    def __init__(self, device: torch.device, event: Any = None) -> None:
+        self.event: Any = None
         self.at = 0.0
-        if self.event is not None:
-            self.event.record(torch.cuda.current_stream(device))
+        if device.type in ("cuda", "npu"):
+            device_api = torch.get_device_module(device)
+            self.event = device_api.Event(enable_timing=True) if event is None else event
+            self.event.record(device_api.current_stream(device))
         else:
             self.at = time.perf_counter()
 
@@ -176,16 +178,19 @@ class PyTorchExecutor:
         self._dec_h2d_dev: torch.Tensor | None = None
         self._pref_tok_pin: torch.Tensor | None = None
         self._d2h_ring: torch.Tensor | None = None
-        self._event_ring: list[torch.cuda.Event] = []
+        self._spec_d2h_ring: torch.Tensor | None = None
+        self._event_ring: list[Any] = []
         self._event_cursor = 0
+        self._buffer_cursor = 0
         if any("cuda" in getattr(d, "capabilities", ()) for d in platform.devices()) and torch.get_num_threads() > 8:
             torch.set_num_threads(8)
 
     def _mark(self, device: torch.device) -> Mark:
-        if device.type != "cuda":
+        if device.type not in ("cuda", "npu"):
             return Mark(device)
         if not self._event_ring:
-            self._event_ring = [torch.cuda.Event(enable_timing=True) for _ in range(_EVENT_RING_SIZE)]
+            api = torch.get_device_module(device)
+            self._event_ring = [api.Event(enable_timing=True) for _ in range(_EVENT_RING_SIZE)]
             self._event_cursor = 0
         ev = self._event_ring[self._event_cursor]
         self._event_cursor = (self._event_cursor + 1) % _EVENT_RING_SIZE
@@ -195,6 +200,9 @@ class PyTorchExecutor:
         return Capacity({kind: store.capacity() for kind, store in self.stores.items()})
 
     def synchronize(self) -> None:
+        if self.spec is not None:
+            device = self.batch.binding.buffers()["last_token"].device
+            self.spec.wait_commit(device)
         self.platform.synchronize(0)
 
     def submit(self, epoch: int, delta: RowDelta, plan: BatchPlan, state: StateOps) -> Step | Resync:
@@ -231,6 +239,8 @@ class PyTorchExecutor:
         """A step without rows on this rank."""
         reason = self.batch.check(delta, plan)
         device = self.batch.binding.buffers()["last_token"].device
+        if self.spec is not None:
+            self.spec.wait_commit(device)
         begin = self._mark(device)
         if not reason:
             self.batch.apply(delta, state)
@@ -258,6 +268,8 @@ class PyTorchExecutor:
         device = last_token.device
         rows = [int(r) for r in plan.rows.values()]
         num_tokens = [int(n) for n in plan.num_tokens.values()]
+        buffer_slot = self._buffer_cursor % 8
+        self._buffer_cursor += 1
         positions = [int(p) for p in plan.positions.values()]
         sample_at: list[int] | None = None
         sample_mask: list[bool] | None = None
@@ -276,32 +288,39 @@ class PyTorchExecutor:
         from_prev = plan.from_previous.values()
         starting = [r for r, p, f in zip(rows, positions, from_prev, strict=True) if p == 0 and not f]
         if starting:
+            if self.spec is not None:
+                self.spec.wait_commit(device)
             for kind, store in self.stores.items():
                 ids = self.batch.ids(kind)
                 fresh = [i for r in starting for i in ids.get(r, []) if (kind, i) not in restored]
                 if fresh:
                     store.clear(fresh)
-        self._copies(state, "before")
+        if state.copy:
+            if self.spec is not None:
+                self.spec.wait_commit(device)
+            self._copies(state, "before")
 
         rows_dev_cached: torch.Tensor | None = None
         end_dev: torch.Tensor | None = None
         if plan.phase == "decode" and not len(plan.tokens) and all(n == 1 for n in num_tokens) and all(from_prev):
-            if device.type == "cuda":
+            if device.type in ("cuda", "npu"):
                 n_rows = len(rows)
                 cap = max(n_rows, int(getattr(self.batch, "max_rows", n_rows)), 128)
                 if (self._dec_h2d_pin is None or self._dec_h2d_dev is None
-                        or self._dec_h2d_dev.device != device or self._dec_h2d_pin.shape[2] < n_rows):
-                    self._dec_h2d_pin = torch.empty((8, 2, cap), dtype=torch.int64, pin_memory=True)
-                    self._dec_h2d_dev = torch.empty((2, cap), dtype=torch.int64, device=device)
-                pin_slot = self._dec_h2d_pin[epoch & 7][:, :n_rows]
-                pin_slot.copy_(torch.tensor([[r + 1 for r in rows], positions], dtype=torch.int64))
-                dev_slot = self._dec_h2d_dev[:, :n_rows]
+                        or self._dec_h2d_dev.device != device or self._dec_h2d_pin.shape[1] < 2 * n_rows):
+                    self._dec_h2d_pin = torch.empty((8, 2 * cap), dtype=torch.int64, pin_memory=True)
+                    self._dec_h2d_dev = torch.empty(2 * cap, dtype=torch.int64, device=device)
+                pin_slot = self._dec_h2d_pin[buffer_slot][:2 * n_rows]
+                pin_arr = pin_slot.numpy()
+                pin_arr[:n_rows] = [r + 1 for r in rows]
+                pin_arr[n_rows:] = positions
+                dev_slot = self._dec_h2d_dev[:2 * n_rows]
                 dev_slot.copy_(pin_slot, non_blocking=True)
-                rows_dev_cached, pos = dev_slot[0], dev_slot[1]
+                rows_dev_cached, pos = dev_slot[:n_rows], dev_slot[n_rows:]
             else:
                 rows_dev_cached = on_device(torch.tensor([r + 1 for r in rows], dtype=torch.int64), device)
                 pos = on_device(torch.tensor(positions, dtype=torch.int64), device)
-            input_ids = last_token[rows_dev_cached]
+            input_ids = last_token.index_select(0, rows_dev_cached)
         else:
             n_tok = len(plan.tokens)
             if n_tok == 0:
@@ -357,8 +376,8 @@ class PyTorchExecutor:
 
         counts: torch.Tensor | None = None
         if self.spec is not None and plan.phase == "decode":
-            next_token_ids, _, done = self.spec.decode(plan, rows, positions, input_ids,
-                                                            self.batch.track("gdn.slots"))
+            next_token_ids, _, done = self.spec.decode(
+                plan, rows, positions, input_ids, self.batch.track("gdn.slots"), row_slots=rows_dev_cached)
             counts, logits = done.lengths, next_token_ids
         elif self.spec is not None:
             next_token_ids, logits = self.spec.prefill(plan, rows, num_tokens, positions, input_ids, pos, last_index)
@@ -382,21 +401,30 @@ class PyTorchExecutor:
             else:
                 next_token_ids = torch.empty(0, dtype=torch.int32, device=device)
         tokens = next_token_ids
-        if device.type == "cuda":  # async_d2h: into pinned memory, without waiting for the device
+        if device.type in ("cuda", "npu"):  # async_d2h: into pinned memory, without waiting for the device
             if counts is None and next_token_ids.ndim == 1:
                 n_out = next_token_ids.shape[0]
                 cap_out = max(n_out, int(getattr(self.batch, "max_rows", n_out)), 128)
                 if (self._d2h_ring is None or self._d2h_ring.dtype != next_token_ids.dtype
                         or self._d2h_ring.shape[1] < n_out):
                     self._d2h_ring = torch.empty((8, cap_out), dtype=next_token_ids.dtype, pin_memory=True)
-                tokens = self._d2h_ring[epoch & 7][:n_out]
+                tokens = self._d2h_ring[buffer_slot][:n_out]
+                tokens.copy_(next_token_ids, non_blocking=True)
+            elif counts is not None and next_token_ids.ndim == 2:
+                n_r, n_d = next_token_ids.shape
+                cap_r = max(n_r, int(getattr(self.batch, "max_rows", n_r)), 128)
+                if (self._spec_d2h_ring is None or self._spec_d2h_ring.dtype != next_token_ids.dtype
+                        or self._spec_d2h_ring.shape[1] < n_r or self._spec_d2h_ring.shape[2] < n_d):
+                    self._spec_d2h_ring = torch.empty((8, cap_r, n_d), dtype=next_token_ids.dtype, pin_memory=True)
+                tokens = self._spec_d2h_ring[buffer_slot][:n_r, :n_d]
                 tokens.copy_(next_token_ids, non_blocking=True)
             else:
                 tokens = torch.empty(next_token_ids.shape, dtype=next_token_ids.dtype, pin_memory=True)
                 tokens.copy_(next_token_ids, non_blocking=True)
-        if device.type == "npu":
-            tokens = tokens.cpu()
-        self._copies(state, "after")
+        if state.copy:
+            if self.spec is not None and any(c.when == "after" for c in state.copy):
+                self.spec.wait_commit(device)
+            self._copies(state, "after")
         end, previous = self._mark(device), self.last_end
         self.last_end = end
         host_us = (time.perf_counter() - start) * 1e6

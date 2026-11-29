@@ -20,23 +20,28 @@ from core.contracts.policy import COMPOSE, StepView, Take
 
 
 class PrefillFirst:
-    def __init__(self, min_chunk_tokens: Callable[[], int] = lambda: 0) -> None:
+    def __init__(self, min_chunk_tokens: Callable[[], int] = lambda: 0,
+                 max_chunk_tokens: Callable[[], int] = lambda: 0) -> None:
         self.min_chunk_tokens = min_chunk_tokens
+        self.max_chunk_tokens = max_chunk_tokens
 
     def compose(self, view: StepView) -> list[Take]:
         takes: list[Take] = []
         budget, rows = view.token_budget, view.free_rows
         min_chunk = self.min_chunk_tokens()
+        limit = self.max_chunk_tokens()
+        if limit <= 0:
+            limit = budget
         for c in view.prefilling:
             if budget <= 0:
                 break
-            n = min(budget, c.prompt - c.planned)
+            n = min(budget, limit, c.prompt - c.planned)
             takes.append(Take(c.request, n))
             budget -= n
         for c in view.waiting:
             if budget <= 0 or rows <= 0:
                 break
-            need = c.prompt - c.planned
+            need = min(limit, c.prompt - c.planned)
             if takes and need > budget and budget < min_chunk:
                 break
             n = min(budget, need)
@@ -50,5 +55,14 @@ class PrefillFirst:
 
 class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
+        page_size = int(config["state.kv.page_size"]) if config["alloc.radix_cache"] else 1
+
+        def check_chunk(value: int) -> None:
+            if 0 < value < page_size:
+                raise ValueError(f"policy.max_chunk_tokens must be at least the radix page size ({page_size})")
+
+        check_chunk(int(config["policy.max_chunk_tokens"]))
         ctx.on_config("policy.min_chunk_tokens", lambda value: None)
-        ctx.provide(COMPOSE, PrefillFirst(lambda: int(config["policy.min_chunk_tokens"])))
+        ctx.on_config("policy.max_chunk_tokens", check_chunk)
+        ctx.provide(COMPOSE, PrefillFirst(lambda: int(config["policy.min_chunk_tokens"]),
+                                          lambda: int(config["policy.max_chunk_tokens"])))

@@ -86,3 +86,16 @@
   1. `WeightStore.declare` 在释放 `buffers_` 时同步弹出 `self.tensors`、`self.decls`、`self.filled`，使 `torch.cuda.empty_cache()` 真正归还旧权重显存（回归测试：`tests/gpu/test_state_rebuild.py::test_a_weight_store_redeclared_in_place_gives_the_old_tensors_back_before_allocating`）。
   2. `models.ds1017` 的 `Unit.__init__` 注册 `ctx.effect(lambda: self.model.close, ...)`，卸载时清空 `self._cached`、`self._views`、`self.placement.stacks` 并解绑 `self.layers.set_tables`，让旧权重张量引用计数立即归零。
   3. `models.ds1017.start()` 按声明计算新权重字节数；当原地扩权重（`weights_bytes > held_bytes > 0`）时先缩状态池再扩权重，缩权重时反之。
+
+## 补充记录（2026-11-27）：Ascend Qwen 启用 MTP 的热更与回滚均发生显存不足
+
+- 原生 Qwen3.6-35B-A3B-W8A8，两个 910C die 各跑独立副本。旧实例 identity 为 `2ae0f895853b78b4`，运行目录 `/tmp/rsinfer-qwen36-native-packed`。ACL Graph 桶为 1、2、4、8。
+- 从独立源码热启用单步 MTP，`spec.algorithm=eagle`、`spec.num_steps=1`、`spec.num_draft_tokens=2`，同时把 `weights.path` 改为指向同一检查点的符号链接，令计划重载权重池。显存比例降至 0.80，图预算升至 3 GiB。检查和 dry-run 通过。
+- 事务 3 执行时，两 rank 都在再次申请 514 MiB 时 OOM，已分配约 60.6 GiB。回滚时同处再次 OOM，返回 `change.recovery_required`。原始回执为实验目录下 `apply-mtp-v1.json`。
+- 预期应用成功，或在失败后重新服务原配置。本轮保留事务并以单独运行目录冷启动候选。另检查到模型缓存与注意力图回调持有权重或状态引用，已缩短这两处引用的生命周期，尚未复测这次重载。
+
+### 2026-11-27，910C 在睡眠期间切换专家权重存储方向
+
+- 两个独立副本的空闲引擎从 `c7bdcbf3c380b283` 执行事务 26 进入睡眠。事务 28 在睡眠时切换专家 INT8 NZ 矩阵的物理存储方向，所有逻辑名称、形状、 dtype 和权重文件一致，同时将图桶恢复到 1、2、4、8 行。 [睡眠回执](../../.runs/qwen36-research/round3/expert-transpose-sleep.json) · [睡眠状态下的变更](../../.runs/qwen36-research/round3/apply-expert-transpose-storage.json)
+- 事务 29 唤醒时，一个 worker 再分配 20 MiB、另一个再分配 514 MiB 时 OOM，PyTorch 当时报告活跃分配约 60.11 和 60.15 GiB。两者均撤回到睡眠配置。撤回后用 `npu-smi` 采样，两个 worker 各占 41585 MB。此处仅记录撤回之后的占用，释放与重新分配的归属仍待定位。 [唤醒回执](../../.runs/qwen36-research/round3/expert-transpose-wake.json) · [撤回后设备占用](../../.runs/qwen36-research/round3/expert-transpose-asleep-memory.txt)
+- 停止该实验引擎，采用相同 checkpoint、状态容量与 6 GiB 图预算冷启动。两个副本完成整图录制，24 项基础输出及 3 组冷暖前缀检查通过。 [冷启动结果](../../.runs/qwen36-research/round3/expert-transpose-cold-run.log)

@@ -50,7 +50,8 @@ class OpenAICompletionRequest(BaseModel):
     model: str
     prompt: str | None = None
     messages: list[ChatMessage] | None = None
-    max_tokens: int = Field(default=16, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     temperature: float = Field(default=1.0, ge=0, allow_inf_nan=False)
     top_k: int = Field(default=-1, ge=-1, lt=2**31)
     top_p: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
@@ -282,7 +283,12 @@ class FrontendManager:
             raise HTTPException(404, "unknown model")
         if request.n != 1 or request.presence_penalty or request.frequency_penalty:
             raise HTTPException(400, "this frontend supports n=1 and zero repetition penalties")
-        if request.max_tokens > self.max_tokens or request.top_k < -1:
+        max_tokens = (
+            request.max_completion_tokens
+            if request.max_completion_tokens is not None
+            else (request.max_tokens if request.max_tokens is not None else 16)
+        )
+        if max_tokens > self.max_tokens or request.top_k < -1:
             raise HTTPException(400, "generation limit or top_k is out of range")
         stops = [request.stop] if isinstance(request.stop, str) else request.stop
         if any(not s for s in stops):
@@ -310,7 +316,7 @@ class FrontendManager:
             reasoning=ReasoningStream(self.reasoning_end) if chat and self.reasoning_end else None)
         new = NewRequest(uid, Column.of("i64", prompt),
                          SamplingParams(request.temperature, request.top_p, request.top_k, request.seed),
-                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids),
+                         max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids),
                          request.cache_salt or "")
         try:
             sent = await self.channel.send(Requests(new=[new]))

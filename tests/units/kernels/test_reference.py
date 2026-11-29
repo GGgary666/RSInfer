@@ -23,7 +23,7 @@ torch.manual_seed(0)
 
 INVARIANT = {"embed.lookup@1", "kv.store@1", "attn.kv_indices@1", "attn.extend@1", "attn.decode@1",
              "attn.paged_extend@1", "attn.paged_decode@1", "gdn.conv1d_fn@1", "gdn.chunk_delta_rule@1",
-             "gdn.track_states@1", "gdn.commit_states@1"}
+             "gdn.track_states@1", "gdn.commit_states@1", "gdn.copy_rows@1"}
 """Loop over sequences or only move data; checked bit for bit below (the paged attention through
 the native one, whose bits it gives), ``gdn.commit_states@1`` in test_spec_reference.py.""" 
 
@@ -32,6 +32,22 @@ def test_only_the_per_sequence_references_claim_batch_invariance() -> None:
     """A new claim needs a check here. One op over the whole batch (linear, norms, RoPE, the
     batched decode steps, sampling) does not claim it: fp32 linear differs in the last bits."""
     assert {name for name, *_, invariant in DEFINITIONS if invariant} == INVARIANT
+
+
+def test_copy_rows_keeps_selected_values_across_layouts_and_aliases() -> None:
+    from kernels.reference.spec import copy_rows
+
+    data = torch.arange(4 * 3 * 5 * 7, dtype=torch.float32).reshape(4, 3, 5, 7)
+    source = data.transpose(-1, -2)
+    target = torch.full_like(source, -1, dtype=torch.bfloat16)
+    src, dst = torch.tensor([3, 0, 1]), torch.tensor([1, 2, 0])
+    copy_rows(source, target, src, dst, len(dst))
+    assert torch.equal(target[dst], source[src].bfloat16())
+    assert (target[3] == -1).all()
+    expected = source.clone()
+    expected[dst] = source[:3].clone()
+    copy_rows(source, source, None, dst, len(dst))
+    assert torch.equal(source, expected)
 
 
 def test_norms_match_hf() -> None:

@@ -18,5 +18,7 @@ captures_graph = true
 "plan.graph_buckets" = { type = "list", default = [], binding = "startup", doc = "Rows of each decode graph; empty: powers of two up to min(batch.max_rows, 8). A step no bucket holds runs eagerly." }
 "plan.graph_memory_bytes" = { type = "int", default = 1073741824, binding = "startup", doc = "Device memory the decode graphs may keep (one pool for all buckets), out of what holder.mem_fraction leaves free." }
 
+"plan.gdn_prefill_graph_tokens" = { type = "int", default = 0, binding = "startup", doc = "Largest single-row GDN prefill token bucket to capture on Ascend; 0 disables it. Buckets share the plan memory budget." }
+
 [reads]
 config = ["batch.max_rows", "holder.sleep"]

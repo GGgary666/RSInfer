@@ -90,6 +90,17 @@ class Group:
         dist.all_reduce(out, group=self.host_group)
         return out.to(tensor.device)
 
+    def reduce_inplace(self, tensor: torch.Tensor) -> torch.Tensor:
+        """In-place device ``all_reduce`` sum when possible, avoiding an extra clone."""
+        if self.size == 1:
+            return tensor
+        if self.device_group is not None and tensor.device.type == self.device_type:
+            self.collectives += 1
+            out = tensor if tensor.is_contiguous() else tensor.contiguous()
+            dist.all_reduce(out, group=self.device_group)
+            return out
+        return self.reduce(tensor)
+
     def _all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
         """``[size * n, ...]``: every rank's ``tensor`` ``[n, ...]``, in rank order."""
         if self.device_group is not None and tensor.device.type == self.device_type:
@@ -100,6 +111,12 @@ class Group:
         out = torch.empty(self.size * host.shape[0], *host.shape[1:], dtype=host.dtype)
         dist.all_gather_into_tensor(out, host, group=self.host_group)
         return out.to(tensor.device)
+
+    def all_gather(self, tensor: torch.Tensor) -> torch.Tensor:
+        """``[size, ...]``: every rank's ``tensor``, in rank order."""
+        if self.size == 1:
+            return tensor.unsqueeze(0)
+        return self._all_gather(tensor.unsqueeze(0))
 
     def prefix_ready(self, ready: bool) -> bool:
         if self.prefix_group is None:
